@@ -6,6 +6,9 @@
 #include <vector>
 #include <mutex>
 #include <cstdint>
+#include <map>
+#include <optional>
+#include <random>
 
 // Holds the configuration parsed from Common.cfg
 struct CommonConfig {
@@ -40,6 +43,9 @@ public:
     // Save a received piece to disk and update the local bitfield
     bool savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceData);
 
+    std::optional<uint32_t> reservePiece(uint32_t neighborId, std::vector<bool> neighborPieces);
+    void releaseRequest(uint32_t neighborId);
+
     // Check if we have completed the download
     bool hasCompleteFile() const;
 
@@ -56,7 +62,9 @@ private:
     std::vector<bool> localBitfield; 
     
     // Mutex to protect file writes and bitfield updates from multiple peer threads
-    std::mutex stateMutex; 
+    mutable std::mutex stateMutex;
+    std::map<uint32_t, uint32_t> requestByNeighbor;
+    std::mt19937 randomEngine{std::random_device{}()};
 
     void loadInitialFile();
     void createPeerDirectory();

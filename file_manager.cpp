@@ -1,4 +1,5 @@
 #include "file_manager.h"
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <sys/stat.h>
@@ -43,12 +44,44 @@ void FileManager::loadInitialFile() {
 }
 
 protocol::Bytes FileManager::getLocalBitfieldBytes() const {
+    std::lock_guard<std::mutex> lock(stateMutex);
     return protocol::packBitfield(localBitfield);
 }
 
+std::optional<uint32_t> FileManager::reservePiece(uint32_t neighborId, std::vector<bool> neighborPieces) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (neighborPieces.size() != localBitfield.size()) {
+        throw std::invalid_argument("Wrong number of pieces in neighbor bitfield.");
+    }
+    if (requestByNeighbor.count(neighborId)) return std::nullopt;
+
+    // Exclude requests already in flight on any connection.
+    for (const auto& request : requestByNeighbor) {
+        neighborPieces[request.second] = false;
+    }
+    std::vector<uint32_t> candidates;
+    for (uint32_t i = 0; i < neighborPieces.size(); ++i) {
+        if (neighborPieces[i] && !localBitfield[i]) candidates.push_back(i);
+    }
+    if (candidates.empty()) return std::nullopt;
+
+    std::uniform_int_distribution<size_t> pick(0, candidates.size() - 1);
+    uint32_t piece = candidates[pick(randomEngine)];
+    requestByNeighbor.emplace(neighborId, piece);
+    return piece;
+}
+
+void FileManager::releaseRequest(uint32_t neighborId) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    requestByNeighbor.erase(neighborId);
+}
+
 protocol::Bytes FileManager::getPieceData(uint32_t pieceIndex) const {
-    if (pieceIndex >= config.totalPieces || !localBitfield[pieceIndex]) {
-        throw std::invalid_argument("Requested piece not available locally.");
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if (pieceIndex >= config.totalPieces || !localBitfield[pieceIndex]) {
+            throw std::invalid_argument("Requested piece not available locally.");
+        }
     }
 
     std::ifstream inFile(config.fileName, std::ios::binary);
@@ -73,7 +106,7 @@ protocol::Bytes FileManager::getPieceData(uint32_t pieceIndex) const {
 bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceData) {
     std::lock_guard<std::mutex> lock(stateMutex);
     
-    if (localBitfield[pieceIndex]) {
+    if (localBitfield.at(pieceIndex)) {
         return false; // Already have it
     }
 
@@ -92,9 +125,14 @@ bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceDat
     uint64_t offset = static_cast<uint64_t>(pieceIndex) * config.pieceSize;
     outFile.seekp(offset);
     outFile.write(reinterpret_cast<const char*>(pieceData.data()), pieceData.size());
+    outFile.close();
+    if (!outFile) throw std::runtime_error("Cannot save piece to " + filePath);
 
     // Update local state
     localBitfield[pieceIndex] = true;
+    auto request = std::find_if(requestByNeighbor.begin(), requestByNeighbor.end(),
+        [pieceIndex](const auto& entry) { return entry.second == pieceIndex; });
+    if (request != requestByNeighbor.end()) requestByNeighbor.erase(request);
     
     std::cout << "[FileManager] Peer " << myPeerId << " saved piece " << pieceIndex 
               << ". Progress: " << pieceIndex + 1 << "/" << config.totalPieces << std::endl;
@@ -103,6 +141,7 @@ bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceDat
 }
 
 bool FileManager::hasCompleteFile() const {
+    std::lock_guard<std::mutex> lock(stateMutex);
     for (bool has : localBitfield) {
         if (!has) return false;
     }
