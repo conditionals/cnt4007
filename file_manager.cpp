@@ -48,6 +48,17 @@ protocol::Bytes FileManager::getLocalBitfieldBytes() const {
     return protocol::packBitfield(localBitfield);
 }
 
+bool FileManager::needsAnyPiece(const std::vector<bool>& neighborPieces) const {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (neighborPieces.size() != localBitfield.size()) {
+        throw std::invalid_argument("Wrong number of pieces in neighbor bitfield.");
+    }
+    for (size_t i = 0; i < neighborPieces.size(); ++i) {
+        if (neighborPieces[i] && !localBitfield[i]) return true;
+    }
+    return false;
+}
+
 std::optional<uint32_t> FileManager::reservePiece(uint32_t neighborId, std::vector<bool> neighborPieces) {
     std::lock_guard<std::mutex> lock(stateMutex);
     if (neighborPieces.size() != localBitfield.size()) {
@@ -109,6 +120,9 @@ bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceDat
     if (localBitfield.at(pieceIndex)) {
         return false; // Already have it
     }
+    uint64_t offset = static_cast<uint64_t>(pieceIndex) * config.pieceSize;
+    auto expectedSize = std::min<uint64_t>(config.pieceSize, config.fileSize - offset);
+    if (pieceData.size() != expectedSize) throw std::invalid_argument("Wrong piece size.");
 
     // Open the peer's specific file in append/binary mode or seek to write
     std::string filePath = peerDir + config.fileName;
@@ -122,7 +136,6 @@ bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceDat
         outFile.open(filePath, std::ios::in | std::ios::out | std::ios::binary);
     }
 
-    uint64_t offset = static_cast<uint64_t>(pieceIndex) * config.pieceSize;
     outFile.seekp(offset);
     outFile.write(reinterpret_cast<const char*>(pieceData.data()), pieceData.size());
     outFile.close();

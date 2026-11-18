@@ -36,6 +36,7 @@ public:
 
     // Get the local bitfield to send in the initial Bitfield message
     protocol::Bytes getLocalBitfieldBytes() const;
+    bool needsAnyPiece(const std::vector<bool>& neighborPieces) const;
     
     // Get a specific piece from disk to send to a neighbor
     protocol::Bytes getPieceData(uint32_t pieceIndex) const;

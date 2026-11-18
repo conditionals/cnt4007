@@ -3,7 +3,7 @@ AR ?= ar
 CPPFLAGS ?=
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Wpedantic
 
-SOURCES := file_manager.cpp protocol.cpp stream_decoder.cpp
+SOURCES := file_manager.cpp peer_connection.cpp protocol.cpp stream_decoder.cpp
 OBJECTS := $(SOURCES:.cpp=.o)
 LIBRARY := libcnt4007.a
 

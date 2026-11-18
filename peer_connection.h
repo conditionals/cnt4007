@@ -3,7 +3,8 @@
 
 #include "protocol.h"
 #include "stream_decoder.h"
-#include <functional>
+#include <mutex>
+#include <optional>
 #include <thread>
 #include <atomic>
 #include <cstdint>
@@ -38,8 +39,14 @@ public:
 private:
     int sockfd;
     uint32_t myPeerId;
-    uint32_t remotePeerId;
+    std::atomic<uint32_t> remotePeerId;
     FileManager& fileManager;
+    std::mutex sendMutex;
+    // Only the read thread updates this neighbor's download state.
+    std::vector<bool> neighborPieces;
+    bool choked = true;
+    std::optional<bool> lastInterestSent;
+    std::optional<uint32_t> pendingPiece;
     
     protocol::StreamDecoder decoder;
     std::thread readThread;
@@ -50,6 +57,8 @@ private:
     
     // Processes a fully decoded message
     void handleMessage(const protocol::Message& msg);
+    void requestNextPiece();
+    void updateInterest();
 };
 
 #endif
