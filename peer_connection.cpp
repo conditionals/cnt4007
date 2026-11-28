@@ -36,7 +36,9 @@ void PeerConnection::sendHandshake() {
     protocol::Bytes handshake = protocol::encodeHandshake(myPeerId);
     std::lock_guard<std::mutex> lock(sendMutex);
     if (!isConnected) throw std::runtime_error("Connection is closed.");
+    if (handshakeSent) return;
     sendAll(sockfd, handshake);
+    handshakeSent = true;
     std::cout << "[Network] Peer " << myPeerId << " sent handshake to Peer " << remotePeerId << std::endl;
 }
 
@@ -44,12 +46,41 @@ void PeerConnection::sendMessage(const protocol::Message& msg) {
     protocol::Bytes encoded = protocol::encodeMessage(msg);
     std::lock_guard<std::mutex> lock(sendMutex);
     if (!isConnected) throw std::runtime_error("Connection is closed.");
+    if (!bitfieldSent) throw std::logic_error("Handshake is still in progress.");
+    // A choke can be sent while the requested piece is being read from disk.
+    if (msg.type == protocol::MessageType::Piece && uploadChoked) return;
     sendAll(sockfd, encoded);
+    if (msg.type == protocol::MessageType::Unchoke) uploadChoked = false;
+    if (msg.type == protocol::MessageType::Choke) uploadChoked = true;
 }
 
 void PeerConnection::startReadLoop() {
+    sendHandshake();
     // Launch a dedicated thread for this peer to handle incoming TCP data
     readThread = std::thread(&PeerConnection::receiveLoop, this);
+}
+
+void PeerConnection::finishHandshake() {
+    auto id = decoder.getPeerId();
+    bool incoming = remotePeerId == 0;
+    if (!incoming && id != remotePeerId) throw std::runtime_error("Unexpected peer ID in handshake.");
+    remotePeerId = id;
+    {
+        std::lock_guard<std::mutex> lock(sendMutex);
+        // Take the bitfield and its position in the download list in one snapshot.
+        auto bits = fileManager.getLocalBitfieldBytes(&announcedDownloads);
+        sendAll(sockfd, protocol::encodeMessage({protocol::MessageType::Bitfield, bits}));
+        bitfieldSent = true;
+    }
+    std::string event = incoming ? "is connected from Peer " : "makes a connection to Peer ";
+    fileManager.logEvent(event + std::to_string(id) + ".");
+}
+
+void PeerConnection::announceDownloads() {
+    for (auto piece : fileManager.downloadsSince(announcedDownloads)) {
+        sendMessage(protocol::makeIndexMessage(protocol::MessageType::Have, piece));
+        ++announcedDownloads;
+    }
 }
 
 void PeerConnection::receiveLoop() {
@@ -59,7 +90,7 @@ void PeerConnection::receiveLoop() {
             // Another connection can finish or release a piece while this socket is idle.
             bool recheck = lastInterestSent.value_or(false);
             pollfd descriptor{sockfd, POLLIN, 0};
-            int ready = poll(&descriptor, 1, recheck ? 500 : -1);
+            int ready = poll(&descriptor, 1, bitfieldSent ? 500 : -1);
             if (ready < 0 && errno == EINTR) continue;
             if (ready < 0) throw std::runtime_error("Socket poll failed.");
             if (ready > 0) {
@@ -68,15 +99,10 @@ void PeerConnection::receiveLoop() {
                 if (count < 0) throw std::runtime_error("Socket read failed.");
                 if (count == 0) break;
                 decoder.append({buffer.begin(), buffer.begin() + count});
-                if (decoder.hasHandshake()) {
-                    auto id = decoder.getPeerId();
-                    if (remotePeerId != 0 && remotePeerId != id) {
-                        throw std::runtime_error("Unexpected peer ID in handshake.");
-                    }
-                    remotePeerId = id;
-                }
+                if (decoder.hasHandshake() && !bitfieldSent) finishHandshake();
                 while (decoder.hasMessage()) handleMessage(decoder.popMessage());
             }
+            if (bitfieldSent) announceDownloads();
             if (recheck) updateInterest();
             requestNextPiece();
         }
@@ -113,26 +139,49 @@ void PeerConnection::handleMessage(const protocol::Message& msg) {
         break;
     case MessageType::Have:
         neighborPieces.at(protocol::getPieceIndex(msg)) = true;
+        fileManager.logEvent("received the 'have' message from " + std::to_string(remotePeerId) +
+                             " for the piece " + std::to_string(protocol::getPieceIndex(msg)) + ".");
         updateInterest();
         break;
     case MessageType::Unchoke:
         choked = false;
+        fileManager.logEvent("is unchoked by " + std::to_string(remotePeerId) + ".");
         break;
     case MessageType::Choke:
         choked = true;
+        fileManager.logEvent("is choked by " + std::to_string(remotePeerId) + ".");
         if (pendingPiece) fileManager.releaseRequest(remotePeerId);
         pendingPiece.reset();
         break;
     case MessageType::Piece: {
         auto index = protocol::getPieceIndex(msg);
         if (pendingPiece != index) break; // A reply can arrive after a choke.
-        fileManager.savePiece(index, {msg.payload.begin() + 4, msg.payload.end()});
+        fileManager.savePiece(index, {msg.payload.begin() + 4, msg.payload.end()}, remotePeerId.load());
         pendingPiece.reset();
         break;
     }
-    default:
-        std::cout << "[Message] Peer " << myPeerId << " received message type: "
-                  << static_cast<int>(msg.type) << " from Peer " << remotePeerId << std::endl;
+    case MessageType::Interested:
+    case MessageType::NotInterested: {
+        neighborInterested = msg.type == MessageType::Interested;
+        std::string name = neighborInterested ? "interested" : "not interested";
+        fileManager.logEvent("received the '" + name + "' message from " + std::to_string(remotePeerId) + ".");
+        break;
+    }
+    case MessageType::Request: {
+        {
+            std::lock_guard<std::mutex> lock(sendMutex);
+            if (uploadChoked) break;
+        }
+        auto index = protocol::getPieceIndex(msg);
+        protocol::Bytes data;
+        try {
+            data = fileManager.getPieceData(index);
+        } catch (const std::invalid_argument&) {
+            break; // We don't have this piece.
+        }
+        sendMessage(protocol::makePieceMessage(index, data));
+        break;
+    }
     }
 }
 

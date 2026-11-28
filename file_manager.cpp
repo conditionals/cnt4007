@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
+#include <ctime>
+#include <iomanip>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <cstring>
@@ -12,11 +15,14 @@ FileManager::FileManager(uint32_t myPeerId, const CommonConfig& config, bool iHa
     
     this->peerDir = "peer_" + std::to_string(myPeerId) + "/";
     createPeerDirectory();
+    dataPath = peerDir + config.fileName;
 
     // Initialize bitfield to all false (0)
     localBitfield.assign(config.totalPieces, false);
 
     if (iHaveFile) {
+        // Also accept older seed setups that keep the original in the working directory.
+        if (!std::filesystem::exists(dataPath)) dataPath = config.fileName;
         loadInitialFile();
     }
 }
@@ -28,9 +34,9 @@ void FileManager::createPeerDirectory() {
 
 void FileManager::loadInitialFile() {
     // If we are a seeder, we read the file, verify it, and set all bits to 1
-    std::ifstream inFile(config.fileName, std::ios::binary);
+    std::ifstream inFile(dataPath, std::ios::binary);
     if (!inFile) {
-        throw std::runtime_error("Seeder cannot find the file: " + config.fileName);
+        throw std::runtime_error("Seeder cannot find the file: " + dataPath);
     }
 
     // We don't necessarily need to keep the whole file in RAM
@@ -43,9 +49,26 @@ void FileManager::loadInitialFile() {
               << config.totalPieces << std::endl;
 }
 
-protocol::Bytes FileManager::getLocalBitfieldBytes() const {
+protocol::Bytes FileManager::getLocalBitfieldBytes(size_t* downloadCount) const {
     std::lock_guard<std::mutex> lock(stateMutex);
+    if (downloadCount) *downloadCount = downloads.size();
     return protocol::packBitfield(localBitfield);
+}
+
+std::vector<uint32_t> FileManager::downloadsSince(size_t count) const {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (count > downloads.size()) throw std::out_of_range("Invalid download count");
+    return {downloads.begin() + count, downloads.end()};
+}
+
+void FileManager::logEvent(const std::string& event) {
+    std::lock_guard<std::mutex> lock(logMutex);
+    std::ofstream log("log_peer_" + std::to_string(myPeerId) + ".log", std::ios::app);
+    log.exceptions(std::ios::badbit | std::ios::failbit);
+    auto now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    log << std::put_time(&local, "%Y-%m-%d %H:%M:%S") << ": Peer " << myPeerId << ' ' << event << std::endl;
 }
 
 bool FileManager::needsAnyPiece(const std::vector<bool>& neighborPieces) const {
@@ -95,7 +118,7 @@ protocol::Bytes FileManager::getPieceData(uint32_t pieceIndex) const {
         }
     }
 
-    std::ifstream inFile(config.fileName, std::ios::binary);
+    std::ifstream inFile(dataPath, std::ios::binary);
     if (!inFile) throw std::runtime_error("Cannot open file for reading piece.");
 
     // Calculate offset and size for this specific piece
@@ -109,12 +132,14 @@ protocol::Bytes FileManager::getPieceData(uint32_t pieceIndex) const {
 
     protocol::Bytes data(sizeToRead);
     inFile.seekg(offset);
-    inFile.read(reinterpret_cast<char*>(data.data()), sizeToRead);
+    if (!inFile.read(reinterpret_cast<char*>(data.data()), sizeToRead)) {
+        throw std::runtime_error("Cannot read the complete piece from " + dataPath);
+    }
 
     return data;
 }
 
-bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceData) {
+bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceData, std::optional<uint32_t> sender) {
     std::lock_guard<std::mutex> lock(stateMutex);
     
     if (localBitfield.at(pieceIndex)) {
@@ -125,30 +150,34 @@ bool FileManager::savePiece(uint32_t pieceIndex, const protocol::Bytes& pieceDat
     if (pieceData.size() != expectedSize) throw std::invalid_argument("Wrong piece size.");
 
     // Open the peer's specific file in append/binary mode or seek to write
-    std::string filePath = peerDir + config.fileName;
-    std::fstream outFile(filePath, std::ios::in | std::ios::out | std::ios::binary);
+    std::fstream outFile(dataPath, std::ios::in | std::ios::out | std::ios::binary);
     
     // If file doesn't exist yet, create it
     if (!outFile) {
-        outFile.open(filePath, std::ios::out | std::ios::binary);
+        outFile.open(dataPath, std::ios::out | std::ios::binary);
         // Pre-allocate file size if needed, or just let it grow
         outFile.close();
-        outFile.open(filePath, std::ios::in | std::ios::out | std::ios::binary);
+        outFile.open(dataPath, std::ios::in | std::ios::out | std::ios::binary);
     }
 
     outFile.seekp(offset);
     outFile.write(reinterpret_cast<const char*>(pieceData.data()), pieceData.size());
     outFile.close();
-    if (!outFile) throw std::runtime_error("Cannot save piece to " + filePath);
+    if (!outFile) throw std::runtime_error("Cannot save piece to " + dataPath);
 
     // Update local state
     localBitfield[pieceIndex] = true;
+    downloads.push_back(pieceIndex);
     auto request = std::find_if(requestByNeighbor.begin(), requestByNeighbor.end(),
         [pieceIndex](const auto& entry) { return entry.second == pieceIndex; });
     if (request != requestByNeighbor.end()) requestByNeighbor.erase(request);
     
-    std::cout << "[FileManager] Peer " << myPeerId << " saved piece " << pieceIndex 
-              << ". Progress: " << pieceIndex + 1 << "/" << config.totalPieces << std::endl;
+    if (sender) {
+        logEvent("has downloaded the piece " + std::to_string(pieceIndex) + " from " +
+                 std::to_string(*sender) + ". Now the number of pieces it has is " +
+                 std::to_string(downloads.size()) + ".");
+        if (downloads.size() == config.totalPieces) logEvent("has downloaded the complete file.");
+    }
 
     return true;
 }

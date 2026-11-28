@@ -35,6 +35,7 @@ public:
     void closeConnection();
 
     uint32_t getRemotePeerId() const { return remotePeerId; }
+    bool isNeighborInterested() const { return isConnected && neighborInterested; }
 
 private:
     int sockfd;
@@ -42,6 +43,11 @@ private:
     std::atomic<uint32_t> remotePeerId;
     FileManager& fileManager;
     std::mutex sendMutex;
+    bool handshakeSent = false;
+    bool bitfieldSent = false;
+    size_t announcedDownloads = 0;
+    bool uploadChoked = true; // Protected by sendMutex, along with outgoing frames.
+    std::atomic<bool> neighborInterested{false};
     // Only the read thread updates this neighbor's download state.
     std::vector<bool> neighborPieces;
     bool choked = true;
@@ -54,6 +60,8 @@ private:
 
     // The main loop that reads bytes from TCP and feeds them to the StreamDecoder
     void receiveLoop();
+    void finishHandshake();
+    void announceDownloads();
     
     // Processes a fully decoded message
     void handleMessage(const protocol::Message& msg);
