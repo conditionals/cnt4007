@@ -1,106 +1,142 @@
 #include "peer_connection.h"
-#include "file_manager.h"
 #include <iostream>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <cstring>
 #include <stdexcept>
 
-// Helper to send all bytes (handles partial sends)
-void sendAll(int sockfd, const protocol::Bytes& data) {
+// Helper to establish outgoing TCP connection
+int connectToPeer(const std::string& hostname, int port) {
+    struct addrinfo hints{}, *res;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    std::string portStr = std::to_string(port);
+    if (getaddrinfo(hostname.c_str(), portStr.c_str(), &hints, &res) != 0) {
+        throw std::runtime_error("Failed to resolve hostname: " + hostname);
+    }
+
+    int sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sockfd < 0) {
+        freeaddrinfo(res);
+        throw std::runtime_error("Failed to create socket");
+    }
+
+    if (connect(sockfd, res->ai_addr, res->ai_addrlen) < 0) {
+        close(sockfd);
+        freeaddrinfo(res);
+        throw std::runtime_error("Failed to connect to " + hostname + ":" + std::to_string(port));
+    }
+
+    freeaddrinfo(res);
+    return sockfd;
+}
+
+// Constructors
+PeerConnection::PeerConnection(int sockfd, uint32_t remotePeerId, uint32_t myPeerId, Logger& logger, MessageHandler handler)
+    : sockfd(sockfd), remotePeerId(remotePeerId), myPeerId(myPeerId), logger(logger), 
+      messageHandler(handler), decoder(1024 * 1024), isConnected(true), 
+      handshakeSent(false), handshakeReceived(false), isIncoming(false) {}
+
+PeerConnection::PeerConnection(int sockfd, uint32_t myPeerId, Logger& logger, MessageHandler handler)
+    : sockfd(sockfd), remotePeerId(0), myPeerId(myPeerId), logger(logger), 
+      messageHandler(handler), decoder(1024 * 1024), isConnected(true), 
+      handshakeSent(false), handshakeReceived(false), isIncoming(true) {}
+
+PeerConnection::~PeerConnection() {
+    close();
+}
+
+// Network Operations
+void PeerConnection::sendAll(const protocol::Bytes& data) {
     size_t totalSent = 0;
-    while (totalSent < data.size()) {
-        ssize_t sent = send(sockfd, data.data() + totalSent, data.size() - totalSent, 0);
+    while (totalSent < data.size() && isConnected) {
+        ssize_t sent = send(sockfd, data.data() + totalSent, data.size() - totalSent, MSG_NOSIGNAL);
         if (sent <= 0) {
-            throw std::runtime_error("Failed to send data to socket.");
+            isConnected = false;
+            break;
         }
         totalSent += sent;
     }
 }
 
-PeerConnection::PeerConnection(int socketFd, uint32_t remotePeerId, uint32_t myPeerId, FileManager& fileMgr)
-    : sockfd(socketFd), myPeerId(myPeerId), remotePeerId(remotePeerId), 
-      fileManager(fileMgr), decoder(1024 * 1024), isConnected(true) {} // 1MB max msg size
-
-PeerConnection::PeerConnection(int socketFd, uint32_t myPeerId, FileManager& fileMgr)
-    : sockfd(socketFd), myPeerId(myPeerId), remotePeerId(0), 
-      fileManager(fileMgr), decoder(1024 * 1024), isConnected(true) {}
-
-PeerConnection::~PeerConnection() {
-    closeConnection();
-}
-
 void PeerConnection::sendHandshake() {
+    if (handshakeSent) return;
     protocol::Bytes handshake = protocol::encodeHandshake(myPeerId);
-    sendAll(sockfd, handshake);
-    std::cout << "[Network] Peer " << myPeerId << " sent handshake to Peer " << remotePeerId << std::endl;
+    sendAll(handshake);
+    handshakeSent = true;
 }
 
 void PeerConnection::sendMessage(const protocol::Message& msg) {
+    if (!isConnected) return;
     protocol::Bytes encoded = protocol::encodeMessage(msg);
-    sendAll(sockfd, encoded);
+    sendAll(encoded);
 }
 
-void PeerConnection::startReadLoop() {
-    // Launch a dedicated thread for this peer to handle incoming TCP data
+void PeerConnection::start() {
     readThread = std::thread(&PeerConnection::receiveLoop, this);
 }
 
 void PeerConnection::receiveLoop() {
-    protocol::Bytes buffer(4096); // Read in 4KB chunks
+    protocol::Bytes buffer(4096);
     
     while (isConnected) {
-        // Read raw bytes from the TCP socket
         ssize_t bytesRead = recv(sockfd, buffer.data(), buffer.size(), 0);
         
         if (bytesRead <= 0) {
-            if (bytesRead == 0) {
-                std::cout << "[Network] Peer " << remotePeerId << " closed connection." << std::endl;
-            } else {
-                std::cerr << "[Network] Error reading from socket for Peer " << remotePeerId << std::endl;
-            }
             isConnected = false;
             break;
         }
 
-        // Feed the raw bytes into the StreamDecoder
-        // We only pass the exact number of bytes read
         protocol::Bytes chunk(buffer.begin(), buffer.begin() + bytesRead);
         
         try {
             decoder.append(chunk);
         } catch (const std::exception& e) {
-            std::cerr << "[Network] StreamDecoder error: " << e.what() << std::endl;
+            std::cerr << "[PeerConnection] Decoder error for peer " << remotePeerId 
+                      << ": " << e.what() << std::endl;
             isConnected = false;
             break;
         }
 
-        // Process any fully assembled messages
+        // Verify Handshake
+        if (!handshakeReceived && decoder.hasHandshake()) {
+            handshakeReceived = true;
+            uint32_t receivedId = decoder.getPeerId();
+            
+            if (isIncoming) {
+                remotePeerId = receivedId;
+                logger.logConnectedFrom(remotePeerId);
+            } else {
+                // Verify the peer is who we expected
+                if (remotePeerId != receivedId) {
+                    std::cerr << "[PeerConnection] Handshake verification failed! Expected " 
+                              << remotePeerId << " but got " << receivedId << std::endl;
+                    isConnected = false;
+                    break;
+                }
+            }
+        }
+
+        // Route fully decoded messages to the handler
         while (decoder.hasMessage()) {
             protocol::Message msg = decoder.popMessage();
-            handleMessage(msg);
+            if (messageHandler) {
+                messageHandler(remotePeerId, msg);
+            }
         }
     }
 }
 
-void PeerConnection::handleMessage(const protocol::Message& msg) {
-    // TODO: This is where the State Machine logic will eventually go
-    // For now, we just log that we received it to prove the pipeline works
-    std::cout << "[Message] Peer " << myPeerId << " received message type: " 
-              << static_cast<int>(msg.type) << " from Peer " << remotePeerId << std::endl;
-    
-    // Ex: If we receive a Bitfield message, we could update our neighbor tracking here
-    if (msg.type == protocol::MessageType::Bitfield) {
-        // protocol::unpackBitfield(msg.payload, fileManager.getTotalPieces());
-    }
-}
-
-void PeerConnection::closeConnection() {
+void PeerConnection::close() {
     if (isConnected) {
         isConnected = false;
         if (readThread.joinable()) {
             readThread.join();
         }
-        close(sockfd);
+        ::close(sockfd);
     }
 }
