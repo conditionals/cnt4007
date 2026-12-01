@@ -133,12 +133,17 @@ void PeerConnection::receiveLoop() {
                 if (count < 0 && errno == EINTR) continue;
                 if (count < 0) throw std::runtime_error("Socket read failed.");
                 if (count == 0) break;
-                decoder.append({buffer.begin(), buffer.begin() + count});
-                if (decoder.hasHandshake() && !bitfieldSent) finishHandshake();
-                while (decoder.hasMessage()) {
-                    auto msg = decoder.popMessage();
-                    handleMessage(msg);
-                    if (messageHandler) messageHandler(remotePeerId, msg);
+                // Process small batches so short messages don't fill the decoder queue.
+                for (ssize_t offset = 0; offset < count; offset += 256) {
+                    auto end = std::min(offset + 256, count);
+                    decoder.append({buffer.begin() + offset, buffer.begin() + end});
+                    if (decoder.hasHandshake() && !bitfieldSent) finishHandshake();
+
+                    while (decoder.hasMessage()) {
+                        auto msg = decoder.popMessage();
+                        handleMessage(msg);
+                        if (messageHandler) messageHandler(remotePeerId, msg);
+                    }
                 }
             }
             if (bitfieldSent) announceDownloads();
