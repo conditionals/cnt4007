@@ -91,3 +91,7 @@ void ServerListener::stop() {
         connections.clear();
     }
 }
+std::vector<std::shared_ptr<PeerConnection>> ServerListener::getConnections() {
+    std::lock_guard<std::mutex> lock(connMutex);
+    return connections;
+}

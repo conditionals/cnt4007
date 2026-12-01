@@ -1,6 +1,7 @@
 #include "peer_connection.h"
 #include "file_manager.h"
 #include <iostream>
+#include <algorithm>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <cerrno>
@@ -99,9 +100,11 @@ void PeerConnection::finishHandshake() {
     {
         std::lock_guard<std::mutex> lock(sendMutex);
         // Take the bitfield and its position in the download list in one snapshot.
+        bool complete = fileManager.hasCompleteFile();
         auto bits = fileManager.getLocalBitfieldBytes(&announcedDownloads);
         sendAll(sockfd, protocol::encodeMessage({protocol::MessageType::Bitfield, bits}));
         bitfieldSent = true;
+        completeAnnounced = complete || announcedDownloads == fileManager.getTotalPieces();
     }
     std::string event = incoming ? "is connected from Peer " : "makes a connection to Peer ";
     fileManager.logEvent(event + std::to_string(id) + ".");
@@ -111,6 +114,7 @@ void PeerConnection::announceDownloads() {
     for (auto piece : fileManager.downloadsSince(announcedDownloads)) {
         sendMessage(protocol::makeIndexMessage(protocol::MessageType::Have, piece));
         ++announcedDownloads;
+        if (announcedDownloads == fileManager.getTotalPieces()) completeAnnounced = true;
     }
 }
 
@@ -170,14 +174,22 @@ void PeerConnection::handleMessage(const protocol::Message& msg) {
     switch (msg.type) {
     case MessageType::Bitfield:
         neighborPieces = protocol::unpackBitfield(msg.payload, fileManager.getTotalPieces());
+        neighborPieceCount = std::count(neighborPieces.begin(), neighborPieces.end(), true);
+        neighborComplete = neighborPieceCount == neighborPieces.size();
         updateInterest();
         break;
-    case MessageType::Have:
-        neighborPieces.at(protocol::getPieceIndex(msg)) = true;
+    case MessageType::Have: {
+        auto index = protocol::getPieceIndex(msg);
+        if (!neighborPieces.at(index)) {
+            neighborPieces[index] = true;
+            ++neighborPieceCount;
+            neighborComplete = neighborPieceCount == neighborPieces.size();
+        }
         fileManager.logEvent("received the 'have' message from " + std::to_string(remotePeerId) +
                              " for the piece " + std::to_string(protocol::getPieceIndex(msg)) + ".");
         updateInterest();
         break;
+    }
     case MessageType::Unchoke:
         choked = false;
         fileManager.logEvent("is unchoked by " + std::to_string(remotePeerId) + ".");
@@ -191,7 +203,9 @@ void PeerConnection::handleMessage(const protocol::Message& msg) {
     case MessageType::Piece: {
         auto index = protocol::getPieceIndex(msg);
         if (pendingPiece != index) break; // A reply can arrive after a choke.
-        fileManager.savePiece(index, {msg.payload.begin() + 4, msg.payload.end()}, remotePeerId.load());
+        if (fileManager.savePiece(index, {msg.payload.begin() + 4, msg.payload.end()}, remotePeerId.load())) {
+            downloadedBytes += msg.payload.size() - 4;
+        }
         pendingPiece.reset();
         break;
     }

@@ -43,7 +43,14 @@ public:
     uint32_t getRemotePeerId() const { return remotePeerId; }
     bool isNeighborInterested() const { return isConnected && neighborInterested; }
 
+    uint64_t takeDownloadedBytes() { return downloadedBytes.exchange(0); }
+    bool finishedExchange() const { return neighborComplete && (completeAnnounced || !isConnected); }
+
 private:
+    size_t neighborPieceCount = 0;
+    std::atomic<uint64_t> downloadedBytes{0};
+    std::atomic<bool> neighborComplete{false};
+    std::atomic<bool> completeAnnounced{false};
     int sockfd;
     uint32_t myPeerId;
     std::atomic<uint32_t> remotePeerId;

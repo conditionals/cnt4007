@@ -1,4 +1,6 @@
 #include "config.h"
+#include "neighbors.h"
+#include <algorithm>
 #include "file_manager.h"
 #include "logger.h"
 #include "server_listener.h"
@@ -11,7 +13,6 @@
 #include <csignal>
 #include <atomic>
 
-// TODO: Global flag for graceful shutdown (Diego will tie this to the completion condition)
 std::atomic<bool> keepRunning(true);
 
 void signalHandler(int signum) {
@@ -33,6 +34,10 @@ int main(int argc, char* argv[]) {
     try {
         // 1. Parse Configuration Files
         CommonConfig commonCfg = parseCommonConfig("Common.cfg");
+        if (commonCfg.unchokingInterval <= 0 || commonCfg.optimisticUnchokingInterval <= 0 ||
+            commonCfg.numPreferredNeighbors < 0) {
+            throw std::runtime_error("Invalid neighbor configuration.");
+        }
         std::vector<PeerInfo> allPeers = parsePeerInfoConfig("PeerInfo.cfg");
 
         // Find our own peer info
@@ -87,11 +92,35 @@ int main(int argc, char* argv[]) {
 
         // 6. Main Loop
         // The peer stays alive until the completion condition is met or a SIGINT is received.
+        using Clock = std::chrono::steady_clock;
+        auto preferredInterval = std::chrono::seconds(commonCfg.unchokingInterval);
+        auto optimisticInterval = std::chrono::seconds(commonCfg.optimisticUnchokingInterval);
+        auto nextPreferred = Clock::now() + preferredInterval;
+        auto nextOptimistic = Clock::now() + optimisticInterval;
+        Neighbors neighbors;
         while (keepRunning) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            
-            // TODO: Diefo will add logic here to check if all peers have the complete file
-            // if (allPeersHaveCompleteFile()) { keepRunning = false; }
+            auto connections = server.getConnections();
+            connections.insert(connections.end(), outgoingConnections.begin(), outgoingConnections.end());
+            if (files.hasCompleteFile()) {
+                std::set<uint32_t> complete{myPeerId};
+                for (const auto& conn : connections) {
+                    if (conn->finishedExchange()) complete.insert(conn->getRemotePeerId());
+                }
+                if (std::all_of(allPeers.begin(), allPeers.end(), [&](const PeerInfo& peer) {
+                    return complete.count(peer.peerId) != 0;
+                })) break;
+            }
+
+            auto now = Clock::now();
+            bool preferred = now >= nextPreferred;
+            bool optimistic = now >= nextOptimistic;
+            if (preferred || optimistic) {
+                neighbors.update(connections, files, commonCfg.numPreferredNeighbors, preferred, optimistic);
+                if (preferred) nextPreferred = now + preferredInterval;
+                if (optimistic) nextOptimistic = now + optimisticInterval;
+            }
+            std::this_thread::sleep_until(std::min({nextPreferred, nextOptimistic,
+                                                   now + std::chrono::milliseconds(250)}));
         }
 
         // 7. Graceful Shutdown

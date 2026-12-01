@@ -21,15 +21,19 @@ FileManager::FileManager(uint32_t myPeerId, const CommonConfig& config, bool iHa
     localBitfield.assign(config.totalPieces, false);
 
     if (iHaveFile) {
-        // Also accept older seed setups that keep the original in the working directory.
-        if (!std::filesystem::exists(dataPath)) dataPath = config.fileName;
+        if (!std::filesystem::exists(dataPath) && std::filesystem::exists(config.fileName)) {
+            std::filesystem::copy_file(config.fileName, dataPath);
+        }
         loadInitialFile();
+    } else {
+        std::ofstream output(dataPath, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error("Cannot create file: " + dataPath);
     }
 }
 
 void FileManager::createPeerDirectory() {
     // Create the peer_[ID] directory if it doesn't exist
-    mkdir(peerDir.c_str(), 0755);
+    std::filesystem::create_directories(peerDir);
 }
 
 void FileManager::loadInitialFile() {
@@ -37,6 +41,10 @@ void FileManager::loadInitialFile() {
     std::ifstream inFile(dataPath, std::ios::binary);
     if (!inFile) {
         throw std::runtime_error("Seeder cannot find the file: " + dataPath);
+    }
+
+    if (std::filesystem::file_size(dataPath) != config.fileSize) {
+        throw std::runtime_error("Wrong seed file size: " + dataPath);
     }
 
     // We don't necessarily need to keep the whole file in RAM

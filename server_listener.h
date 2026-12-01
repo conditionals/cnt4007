@@ -17,6 +17,7 @@ public:
 
     void start();
     void stop();
+    std::vector<std::shared_ptr<PeerConnection>> getConnections();
 
 private:
     int serverSockfd;

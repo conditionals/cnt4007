@@ -3,22 +3,27 @@ AR ?= ar
 CPPFLAGS ?=
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Wpedantic
 
-SOURCES := file_manager.cpp peer_connection.cpp protocol.cpp stream_decoder.cpp
+SOURCES := main.cpp config.cpp logger.cpp server_listener.cpp neighbors.cpp file_manager.cpp peer_connection.cpp protocol.cpp stream_decoder.cpp
 OBJECTS := $(SOURCES:.cpp=.o)
 LIBRARY := libcnt4007.a
 
 .PHONY: all check clean
 
-all: $(LIBRARY)
+all: peerProcess $(LIBRARY)
 
-$(LIBRARY): $(OBJECTS)
+peerProcess: $(OBJECTS)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) -o $@
+
+$(LIBRARY): $(filter-out main.o,$(OBJECTS))
 	$(AR) rcs $@ $^
 
 %.o: %.cpp
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -MMD -MP -c $< -o $@
 
 check:
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fsyntax-only $(SOURCES)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread -fsyntax-only $(SOURCES)
 
 clean:
-	rm -f $(OBJECTS) $(LIBRARY)
+	rm -f peerProcess $(OBJECTS) $(OBJECTS:.o=.d) $(LIBRARY)
+
+-include $(OBJECTS:.o=.d)
