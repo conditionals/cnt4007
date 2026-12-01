@@ -1,6 +1,7 @@
 #ifndef FILE_MANAGER_H
 #define FILE_MANAGER_H
 
+#include "config.h"
 #include "protocol.h"
 #include <string>
 #include <vector>
@@ -9,25 +10,6 @@
 #include <map>
 #include <optional>
 #include <random>
-
-// Holds the configuration parsed from Common.cfg
-struct CommonConfig {
-    int numPreferredNeighbors;
-    int unchokingInterval;
-    int optimisticUnchokingInterval;
-    std::string fileName;
-    uint64_t fileSize;
-    uint32_t pieceSize;
-    uint32_t totalPieces;
-};
-
-// Holds information about a peer parsed from PeerInfo.cfg
-struct PeerInfo {
-    uint32_t peerId;
-    std::string hostname;
-    int port;
-    bool hasFile;
-};
 
 class FileManager {
 public:

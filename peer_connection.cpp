@@ -5,7 +5,36 @@
 #include <sys/socket.h>
 #include <cerrno>
 #include <poll.h>
+#include <netdb.h>
+#include <utility>
 #include <stdexcept>
+
+// Helper to establish outgoing TCP connection
+int connectToPeer(const std::string& hostname, int port) {
+    struct addrinfo hints{}, *res;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    std::string portStr = std::to_string(port);
+    if (getaddrinfo(hostname.c_str(), portStr.c_str(), &hints, &res) != 0) {
+        throw std::runtime_error("Failed to resolve hostname: " + hostname);
+    }
+
+    int sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sockfd < 0) {
+        freeaddrinfo(res);
+        throw std::runtime_error("Failed to create socket");
+    }
+
+    if (connect(sockfd, res->ai_addr, res->ai_addrlen) < 0) {
+        close(sockfd);
+        freeaddrinfo(res);
+        throw std::runtime_error("Failed to connect to " + hostname + ":" + std::to_string(port));
+    }
+
+    freeaddrinfo(res);
+    return sockfd;
+}
 
 // Helper to send all bytes (handles partial sends)
 void sendAll(int sockfd, const protocol::Bytes& data) {
@@ -20,13 +49,15 @@ void sendAll(int sockfd, const protocol::Bytes& data) {
     }
 }
 
-PeerConnection::PeerConnection(int socketFd, uint32_t remotePeerId, uint32_t myPeerId, FileManager& fileMgr)
-    : sockfd(socketFd), myPeerId(myPeerId), remotePeerId(remotePeerId), 
-      fileManager(fileMgr), neighborPieces(fileMgr.getTotalPieces(), false),
+PeerConnection::PeerConnection(int socketFd, uint32_t remotePeerId, uint32_t myPeerId, FileManager& fileMgr,
+                               MessageHandler handler)
+    : sockfd(socketFd), myPeerId(myPeerId), remotePeerId(remotePeerId),
+      fileManager(fileMgr), messageHandler(std::move(handler)), neighborPieces(fileMgr.getTotalPieces(), false),
       decoder(1024 * 1024), isConnected(true) {} // 1MB max msg size
 
-PeerConnection::PeerConnection(int socketFd, uint32_t myPeerId, FileManager& fileMgr)
-    : PeerConnection(socketFd, 0, myPeerId, fileMgr) {}
+PeerConnection::PeerConnection(int socketFd, uint32_t myPeerId, FileManager& fileMgr,
+                               MessageHandler handler)
+    : PeerConnection(socketFd, 0, myPeerId, fileMgr, std::move(handler)) {}
 
 PeerConnection::~PeerConnection() {
     closeConnection();
@@ -100,7 +131,11 @@ void PeerConnection::receiveLoop() {
                 if (count == 0) break;
                 decoder.append({buffer.begin(), buffer.begin() + count});
                 if (decoder.hasHandshake() && !bitfieldSent) finishHandshake();
-                while (decoder.hasMessage()) handleMessage(decoder.popMessage());
+                while (decoder.hasMessage()) {
+                    auto msg = decoder.popMessage();
+                    handleMessage(msg);
+                    if (messageHandler) messageHandler(remotePeerId, msg);
+                }
             }
             if (bitfieldSent) announceDownloads();
             if (recheck) updateInterest();

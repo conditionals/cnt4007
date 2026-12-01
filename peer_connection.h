@@ -3,6 +3,8 @@
 
 #include "protocol.h"
 #include "stream_decoder.h"
+#include <functional>
+#include <string>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -14,12 +16,16 @@ class FileManager;
 
 class PeerConnection {
 public:
+    using MessageHandler = std::function<void(uint32_t, const protocol::Message&)>;
+
     // Constructor for an outgoing connection (Client)
-    PeerConnection(int socketFd, uint32_t remotePeerId, uint32_t myPeerId, FileManager& fileMgr);
-    
+    PeerConnection(int socketFd, uint32_t remotePeerId, uint32_t myPeerId, FileManager& fileMgr,
+                   MessageHandler handler = {});
+
     // Constructor for an incoming connection (Server)
     // remotePeerId is unknown until handshake is received
-    PeerConnection(int socketFd, uint32_t myPeerId, FileManager& fileMgr);
+    PeerConnection(int socketFd, uint32_t myPeerId, FileManager& fileMgr,
+                   MessageHandler handler = {});
 
     ~PeerConnection();
 
@@ -42,6 +48,7 @@ private:
     uint32_t myPeerId;
     std::atomic<uint32_t> remotePeerId;
     FileManager& fileManager;
+    MessageHandler messageHandler;
     std::mutex sendMutex;
     bool handshakeSent = false;
     bool bitfieldSent = false;
@@ -53,7 +60,7 @@ private:
     bool choked = true;
     std::optional<bool> lastInterestSent;
     std::optional<uint32_t> pendingPiece;
-    
+
     protocol::StreamDecoder decoder;
     std::thread readThread;
     std::atomic<bool> isConnected;
@@ -62,11 +69,13 @@ private:
     void receiveLoop();
     void finishHandshake();
     void announceDownloads();
-    
+
     // Processes a fully decoded message
     void handleMessage(const protocol::Message& msg);
     void requestNextPiece();
     void updateInterest();
 };
+
+int connectToPeer(const std::string& hostname, int port);
 
 #endif
