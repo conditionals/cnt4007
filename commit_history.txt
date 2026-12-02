@@ -1,0 +1,19 @@
+* c2f757b add final report pdf
+* cfe9f01 fix decoder queue filling during message bursts
+* ad4e4d2 Add neighbor selection and shut down after all peers finish
+*   c5ebc3c Merge origin/main and integrate peer connection handling
+|\  
+| * e459ed1 implement configuration parsing, logging, and server listener functionality
+* | 833b52b serve pieces and log peer updates
+* | 4000445 hook up piece requests and interest messages
+* | fc6c95f reserve pieces across peer connections
+|/  
+* 3ecf5b7 implemented PeerConnection class for managing peer-to-peer connections and data transmission
+* f1bfb47 added Makefile (preventing any possible compilation issues) - use make clean to remove object files
+*   87be66a Merge branch 'main' of https://github.com/conditionals/cnt4007
+|\  
+| * a10de8d Add team members section to README
+* | d9f12cb Implemented FileManager class for file handling and peer management
+|/  
+* 10cb1aa Add incremental TCP stream reader
+* 2fedac2 add P2P protocol encoding and decodng
